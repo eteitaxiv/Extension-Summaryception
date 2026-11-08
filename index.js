@@ -1939,6 +1939,7 @@ function onChatChanged() {
         await repairIfBranched();
         updateInjection();
         updateUI();
+        syncPauseButtonsWithEnabled();
     }, 100);
 }
 
@@ -2135,6 +2136,10 @@ function updateUI() {
 
         updateSnippetBrowser();
         updateCustomPromptSlots();
+
+        // Enable/disable toggles call updateUI — keep the mes_buttons pause
+        // button in sync with the enabled state (present only when enabled).
+        syncPauseButtonsWithEnabled();
     } catch (e) {
         log('updateUI error:', e);
     }
@@ -2447,23 +2452,7 @@ function bindUIEvents() {
     });
 
     $(document).on('change', '#sc_pause_summarization', function () {
-        const s = getSettings();
-        s.pauseSummarization = $(this).prop('checked');
-        saveSettings();
-
-        if (s.pauseSummarization) {
-            toastr.info(
-                'Summarization paused. Existing summaries will continue to be injected. Use Force Summarize or unpause to catch up.',
-                'Summaryception',
-                { timeOut: 5000 }
-            );
-        } else {
-            toastr.info(
-                'Summarization resumed. Will process new turns automatically.',
-                'Summaryception',
-                { timeOut: 3000 }
-            );
-        }
+        setPauseSummarization($(this).prop('checked'));
     });
 
     $(document).on('change', '#sc_disable_ghosting', function () {
@@ -3281,6 +3270,125 @@ async function fetchProfilesFallback(selectElement, currentValue) {
     }
 }
 
+// ─── Message Action Bar Button (Pause Summarization) ─────────────────
+// A pause/play toggle on every message's action bar (.mes_buttons, the same
+// bar the Cleaner extension manages) so pausing never requires opening the
+// Extensions menu. The state is the global settings.pauseSummarization flag,
+// shared with the settings checkbox via setPauseSummarization().
+
+const PAUSE_BTN_CLASS = 'sc-pause-btn';
+
+/**
+ * Reflect the current pause state on one button (icon + highlight + title).
+ * @param {JQuery<HTMLElement>} $btn
+ */
+function updatePauseButton($btn) {
+    const paused = !!getSettings().pauseSummarization;
+    $btn.toggleClass('sc-paused', paused);
+    $btn.attr('title', paused
+        ? 'Summaryception: summarization is paused — click to resume'
+        : 'Summaryception: pause summarization');
+    // Icon class goes on the button div itself (like ST's native mes_buttons),
+    // not on an inner <i> — an inner element sits off the baseline and looks misaligned.
+    $btn.removeClass(paused ? 'fa-pause' : 'fa-play').addClass(paused ? 'fa-play' : 'fa-pause');
+}
+
+/**
+ * Build the action-bar button for one message.
+ * @returns {JQuery<HTMLElement>}
+ */
+function buildPauseButton() {
+    const $btn = $(`<div class="mes_button ${PAUSE_BTN_CLASS} fa-solid fa-pause" title="Pause Summarization"></div>`);
+    updatePauseButton($btn);
+    $btn.on('click', (e) => {
+        e.stopPropagation();
+        setPauseSummarization(!getSettings().pauseSummarization);
+    });
+    return $btn;
+}
+
+/**
+ * Attach (or refresh) the pause button on the action bar of `messageId`.
+ * When the extension is disabled the button is removed instead — it only
+ * exists while Summaryception is enabled.
+ * @param {number} messageId
+ */
+function attachPauseButton(messageId) {
+    if (Number.isNaN(Number(messageId))) return;
+    const $mes = $(`#chat .mes[mesid="${messageId}"]`);
+    if (!$mes.length) return;
+    const $bar = $mes.find('.mes_buttons').first();
+    if (!$bar.length) return;
+
+    const $existing = $bar.find(`> .${PAUSE_BTN_CLASS}`);
+    if (!getSettings().enabled) {
+        $existing.remove();
+        return;
+    }
+    if ($existing.length) {
+        updatePauseButton($existing);
+        return;
+    }
+
+    // Direct child of the always-visible bar, right before the Edit pencil.
+    const $edit = $bar.find('> .mes_edit');
+    if ($edit.length) {
+        $edit.before(buildPauseButton());
+    } else {
+        $bar.append(buildPauseButton());
+    }
+}
+
+/**
+ * Refresh pause state on every attached button and the settings checkbox.
+ * Called after any pause toggle, whichever UI triggered it.
+ */
+function refreshPauseButtons() {
+    $(`.${PAUSE_BTN_CLASS}`).each(function () { updatePauseButton($(this)); });
+    $('#sc_pause_summarization').prop('checked', !!getSettings().pauseSummarization);
+}
+
+/**
+ * Add/remove the pause button on all rendered messages depending on whether
+ * the extension is enabled. Idempotent and cheap enough to call from updateUI.
+ */
+function syncPauseButtonsWithEnabled() {
+    if (!getSettings().enabled) {
+        $(`.${PAUSE_BTN_CLASS}`).remove();
+        return;
+    }
+    $('#chat .mes').each(function () {
+        attachPauseButton(Number($(this).attr('mesid')));
+    });
+}
+
+/**
+ * Single entry point for toggling pause — used by both the settings checkbox
+ * and the per-message action button, so state, persistence, toasts and UI
+ * stay in sync no matter where the toggle happened.
+ * @param {boolean} paused
+ */
+function setPauseSummarization(paused) {
+    const s = getSettings();
+    s.pauseSummarization = !!paused;
+    saveSettings();
+    refreshPauseButtons();
+
+    if (s.pauseSummarization) {
+        toastr.info(
+            'Summarization paused. Existing summaries will continue to be injected. Use Force Summarize or unpause to catch up.',
+            'Summaryception',
+            { timeOut: 5000 }
+        );
+    } else {
+        toastr.info(
+            'Summarization resumed. Will process new turns automatically.',
+            'Summaryception',
+            { timeOut: 3000 }
+        );
+    }
+}
+
 // ─── Initialization ──────────────────────────────────────────────────
 
 (async function init() {
@@ -3321,6 +3429,10 @@ async function fetchProfilesFallback(selectElement, currentValue) {
     eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
+    // Re-attach the pause button whenever a message (re-)renders, since
+    // SillyTavern rebuilds the action bar from its template each time.
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageId) => attachPauseButton(messageId));
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, (messageId) => attachPauseButton(messageId));
 
     registerSlashCommands();
 
@@ -3328,6 +3440,7 @@ async function fetchProfilesFallback(selectElement, currentValue) {
         registerSumMacro();
         updateInjection();
         updateUI();
+        syncPauseButtonsWithEnabled();
         console.log(LOG_PREFIX, 'v6.0.0 loaded. {{sum}} macro + Connection Settings available');
     });
 })();

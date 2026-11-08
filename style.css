@@ -499,3 +499,10 @@
     flex-direction: column;
     gap: 6px;
 }
+
+/* ─── Pause button in the message action bar (.mes_buttons) ─────────── */
+
+/* Highlight the button while summarization is paused so the state is glanceable. */
+.mes_buttons .sc-pause-btn.sc-paused {
+    color: var(--SmartThemeQuoteColor, #f5b94a);
+}
